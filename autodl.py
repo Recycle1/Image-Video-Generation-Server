@@ -21,10 +21,10 @@ def main():
     c=subs.add_parser("create")
     c.add_argument("--model",choices=["image","video","both"],default="both")
     c.add_argument("--gpu",default="pro6000-p")
-    c.add_argument("--count",type=int,choices=[1,2,4],default=1)
+    c.add_argument("--count",type=int,choices=[1],default=1)
     c.add_argument("--image",required=True,help="Compatible official image UUID")
-    c.add_argument("--disk",type=int,default=400,help="Extra system disk GiB, billed")
-    c.add_argument("--cuda",type=int,default=134)
+    c.add_argument("--disk",type=int,default=200,help="Extra system disk GiB, billed")
+    c.add_argument("--cuda",type=int,default=130)
     c.add_argument("--variant",choices=["fl2va","ref2va","fl2va+ref2va"],default="fl2va")
     c.add_argument("--confirm",action="store_true",help="Actually rent GPU")
     for action in ("status","connect","stop","release"):
@@ -45,7 +45,7 @@ def main():
             print(json.dumps({k:data.get(k) for k in ("snapshot_gpu_alias_name","usage_info","proxy_host","ssh_port")},indent=2))
         else:
             print("Use AutoDL console SSH password if prompted. Ctrl+C closes tunnel.")
-            subprocess.run(["ssh","-N","-o","ExitOnForwardFailure=yes","-L","6006:127.0.0.1:6006","-p",str(data["ssh_port"]),"root@"+data["proxy_host"]],check=True)
+            subprocess.run(["ssh","-N","-o","ExitOnForwardFailure=yes","-L","6006:127.0.0.1:6006","-L","8188:127.0.0.1:8188","-p",str(data["ssh_port"]),"root@"+data["proxy_host"]],check=True)
         return
     if not a.confirm: p.error("Requires --confirm; release deletes the instance. Download all results first.")
     print(api({"stop":"power_off","release":"release"}[a.action],body))

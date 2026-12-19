@@ -3,31 +3,43 @@ set -euo pipefail
 cd "$(dirname "$0")"
 export DATA_DIR="${DATA_DIR:-/root/autodl-tmp/ai-generation}"
 export HF_HOME="${HF_HOME:-$DATA_DIR/hf}"
-export PIP_CACHE_DIR="${PIP_CACHE_DIR:-$DATA_DIR/pip}"
-mkdir -p "$DATA_DIR" "$HF_HOME" "$PIP_CACHE_DIR"
-PYTHON="${PYTHON:-python3}"
-"$PYTHON" -c 'import sys; assert sys.version_info >= (3,11), "Python >=3.11 required"'
-if [[ ! -x .venv/bin/python ]]; then
-  "$PYTHON" -m venv --system-site-packages .venv
+mkdir -p "$DATA_DIR" "$HF_HOME"
+# Locate an existing community-image installation before cloning anything.
+if [[ -z "${COMFY_DIR:-}" ]]; then
+  for candidate in /root/ComfyUI /root/autodl-tmp/ComfyUI /root/autodl-tmp/comfyui /workspace/ComfyUI /opt/ComfyUI "$DATA_DIR/ComfyUI"; do
+    if [[ -f "$candidate/main.py" ]]; then export COMFY_DIR="$candidate"; break; fi
+  done
 fi
-source .venv/bin/activate
-python -m pip --version
-# Keep existing Torch when compatible. Do not silently replace it.
-SG_LANG_SPEC="${SGLANG_SPEC:-sglang[diffusion] @ git+https://github.com/sgl-project/sglang.git@main#subdirectory=python}"
-if ! python -c 'import sglang.multimodal_gen' >/dev/null 2>&1; then
+if [[ -z "${COMFY_DIR:-}" ]]; then
+  export COMFY_DIR="$DATA_DIR/ComfyUI"
+  git clone https://github.com/Comfy-Org/ComfyUI.git "$COMFY_DIR"
+  NEW=1
+else
+  NEW=0
+fi
+[[ -f "$COMFY_DIR/main.py" ]] || { echo "COMFY_DIR 无效: $COMFY_DIR"; exit 1; }
+if [[ -z "${COMFY_PYTHON:-}" ]]; then
+  for candidate in "$COMFY_DIR/.venv/bin/python" "$COMFY_DIR/venv/bin/python"; do
+    if [[ -x "$candidate" ]]; then export COMFY_PYTHON="$candidate"; break; fi
+  done
+fi
+export COMFY_PYTHON="${COMFY_PYTHON:-$(command -v python3)}"
+if [[ "$NEW" == 1 ]]; then
+  "$COMFY_PYTHON" -m venv --system-site-packages "$DATA_DIR/comfy-venv"
+  export COMFY_PYTHON="$DATA_DIR/comfy-venv/bin/python"
   constraint=()
-  if [[ "${ALLOW_TORCH_UPGRADE:-0}" != 1 ]] && python -c 'import torch' >/dev/null 2>&1; then
-    python -c 'import torch; print("torch=="+torch.__version__)' > "$DATA_DIR/torch-constraint.txt"
+  if [[ "${ALLOW_TORCH_UPGRADE:-0}" != 1 ]] && "$COMFY_PYTHON" -c 'import torch' >/dev/null 2>&1; then
+    "$COMFY_PYTHON" -c 'import torch; print("torch=="+torch.__version__)' > "$DATA_DIR/torch-constraint.txt"
     constraint=(-c "$DATA_DIR/torch-constraint.txt")
   fi
-  python -m pip install --pre "${constraint[@]}" --extra-index-url "${TORCH_INDEX:-https://download.pytorch.org/whl/cu134}" "$SG_LANG_SPEC" || {
-    echo "依赖不兼容：请选择兼容的 AutoDL Torch/CUDA 镜像，或确认后设置 ALLOW_TORCH_UPGRADE=1。"; exit 1;
-  }
+  "$COMFY_PYTHON" -m pip install "${constraint[@]}" -r "$COMFY_DIR/requirements.txt" huggingface_hub
 fi
-# ModelScope is optional; only install it for the explicit video download path.
-if [[ " $* " == *" --source modelscope "* ]]; then
-  python -c 'import modelscope' 2>/dev/null || python -m pip install modelscope
+# Existing community install is preserved. Update only by explicit request.
+if [[ "${UPDATE_COMFYUI:-0}" == 1 && "$NEW" == 0 ]]; then
+  git -C "$COMFY_DIR" pull --ff-only
+  "$COMFY_PYTHON" -m pip install -r "$COMFY_DIR/requirements.txt"
 fi
-python -m pip check || echo '注意：基础镜像可能有额外依赖冲突，请检查上面的信息。'
-command -v ffmpeg >/dev/null || { echo '请安装 ffmpeg（apt-get update && apt-get install -y ffmpeg）'; exit 1; }
-exec python start.py "$@"
+# Download helper only; no dependency reset in a preinstalled ComfyUI.
+"$COMFY_PYTHON" -c 'import huggingface_hub' 2>/dev/null || "$COMFY_PYTHON" -m pip install huggingface_hub
+echo "ComfyUI: $COMFY_DIR ; Python: $COMFY_PYTHON"
+exec "$COMFY_PYTHON" start.py "$@"

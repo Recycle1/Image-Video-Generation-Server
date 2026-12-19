@@ -1,98 +1,107 @@
 # Image-Video-Generation-Server
 
-AutoDL + GitHub + MiniMax H3/H3 Image 本地推理部署项目。无需自建镜像，不使用 MiniMax 商业推理 API。通过 SSH 隧道从 Windows 调用统一 HTTP 接口。
+AutoDL + GitHub + **ComfyUI 原生本地 MiniMax H3 / H3 Image**。复用社区镜像或从官方 PyTorch 镜像初始化。通过本地 HTTP API 执行原生节点图，不调用商业模型 API。
 
-**V0.1：部署代码和模拟 HTTP 测试已完成，尚未在真实 AutoDL GPU 验证。** 不保证任意 GPU/镜像兼容。请先用单模型、小任务跑通，后续锁定实测版本。
+V0.2：HTTP、工作流构建和结果下载已通过模拟测试；尚未在真实 GPU 上验证。旧后端已经移除。
 
-## 1. AutoDL 初始化
+## 1. AutoDL 使用方式
 
-租用兼容 Python 3.11+、CUDA 13.x 的官方 PyTorch 镜像。SGLang 当前主分支依赖变化较快，优先选与官方安装文档匹配的版本（当前推荐 CUDA 13.4 / Torch 2.15）。这与基础镜像已带 Torch 不矛盾：脚本默认保留已有 Torch，若解析不兼容会中止，避免盲目重装。可用 SGLANG_SPEC 指定实测过的版本/commit；确实需要升级时明确设置 ALLOW_TORCH_UPGRADE=1。官方基础镜像还需 git、ffmpeg、venv 等工具。
+优先选择带 MiniMax H3、H3 Image 权重和较新 ComfyUI 的社区镜像。确认镜像来源可信、Python/CUDA/Torch 版本及权重格式；不要随意安装不可信自定义节点。没有合适社区镜像也可选官方 PyTorch 基础镜像。
 
-普通容器数据盘建议至少 200GB（image）、250GB（video 单变体）、400–500GB（both），具体以权重版本、缓存和输出为准。双视频变体需要更多。Pro 实例无独立数据盘，应设置 DATA_DIR=/root/ai-generation 并扩容系统盘。租用前核对价格与主机内存，低显存 offload 可能需要 128–256GB 以上内存。首次建议高显存 NVIDIA GPU；24GB/32GB 候选配置未实测，不能保证 4K 或长视频。
-
-在 JupyterLab Terminal 执行：
+在 JupyterLab Terminal：
 
 ```bash
 git clone https://github.com/Recycle1/Image-Video-Generation-Server.git
 cd Image-Video-Generation-Server
 
-bash bootstrap.sh --model image  # 只下载并部署生图
-bash bootstrap.sh --model video  # 只下载并部署视频
-bash bootstrap.sh --model both   # 两者，按需轮换
+# 三选一
+bash bootstrap.sh --model image
+bash bootstrap.sh --model video
+bash bootstrap.sh --model both
 ```
 
-三选一，不是连续运行。默认 both。重新进入仓库可 git pull --ff-only 更新代码。脚本默认存储在 /root/autodl-tmp/ai-generation；自定义 DATA_DIR 环境变量可切换路径。启动过程中会下载权重、检查磁盘和 GPU；日志位于 DATA_DIR/logs。双模型服务首次任务会加载相应模型，切换时终止旧 SGLang 进程以释放 GPU 内存。为避免重复下载，Hugging Face 使用同一 HF_HOME；只有实际共享仓库/文件的权重才能复用。
+已克隆旧版本时先执行 `git pull --ff-only`。
 
-常用参数：
+脚本先寻找常见 ComfyUI 安装路径（/root/ComfyUI、/root/autodl-tmp/ComfyUI、/workspace/ComfyUI 等），优先使用已有 venv 或指定 Python，不重装现有 Torch；不存在时才安装官方 ComfyUI。对于使用 Conda、非标准路径或其他用户的镜像，显式指定：
 
-| 参数 | 含义 |
+```bash
+COMFY_DIR=/root/autodl-tmp/ComfyUI COMFY_PYTHON=/opt/conda/bin/python bash bootstrap.sh --model both
+```
+
+默认复用 8188 端口上已经运行的本地 ComfyUI；也可指定：
+
+```bash
+bash bootstrap.sh --model both --comfy-url http://127.0.0.1:8188 --skip-download
+```
+
+--skip-download 要求已具备选择的权重；缺失即报错。自定义 input 目录时用 --comfy-input-dir 指定实际目录；模型必须在 ComfyUI/models 内或其可识别的子目录。若使用额外模型路径，可将已下载权重链接到 models 对应文件夹。脚本不会停止社区镜像原有 ComfyUI 进程。若启动时发现缺少原生 MiniMax 节点，先在社区镜像的环境中更新官方 ComfyUI（或在确认兼容后设置 UPDATE_COMFYUI=1），不要盲目安装同名自定义节点。
+
+| 参数 | 行为 |
 |---|---|
-| --model image/video/both | 选择模型 |
-| --video-variant fl2va/ref2va/fl2va+ref2va | 文生视频及首尾帧/多参考/双变体，默认 fl2va |
-| --num-gpus 1/2/4/8 | 默认单卡；自动多卡仅 80GB 级 GPU |
-| --profile quality/balanced/economy | 原精度优先，economy 更积极 offload；balanced 当前等同 quality |
-| --source auto/huggingface/modelscope | auto 默认 HF；HF_ENDPOINT 可设置可信镜像站；ModelScope 目前只支持视频 |
-| --image-path /path / --video-path /path | 使用已准备好的本地原始格式权重（如公共模型库） |
-| --load-mode auto/on-demand/resident | auto 单模型预加载，双模型按需切换；禁止双模型常驻 |
-| --download-only | 仅下载，兼容无卡环境；安装依赖仍可能需要较大内存 |
-| --lazy-download | 不预下载，由 SGLang 首次加载时拉取 |
-| --port 6006 | 统一 HTTP 服务端口 |
-| --dry-run | 检测 GPU 并打印命令，不下载/启动模型；可直接运行 python start.py --dry-run |
+| --model image/video/both | 默认 both；只下载选择的模型 |
+| --video-variant fl2va/ref2va/fl2va+ref2va | 默认 fl2va；多参考选择 ref2va |
+| --profile auto/quality/balanced/economy | auto 优先复用现有权重；quality BF16；balanced INT8；economy INT8 + lowvram |
+| --download-only | 仅下载检查权重，不启动 GPU |
+| --skip-download | 不下载，已有权重缺失时报错 |
+| --comfy-dir /path | ComfyUI 安装目录（bootstrap 更推荐 COMFY_DIR） |
+| --comfy-port 8188 | 自动启动 ComfyUI 的端口 |
+| --comfy-url http://127.0.0.1:8188 | 接入已有本地服务 |
+| --comfy-input-dir /path | 已有 ComfyUI 非默认 input 目录 |
+| --port 6006 | HTTP 网关端口 |
 
-不同硬件策略：24/32GB 使用逐层 offload；48/64GB 视频仍尝试 offload；80/96GB 组件卸载由后端自动选择；141GB+ 可由后端使用常驻。自动策略不主动量化。主机 RAM、驱动、GPU 型号及实际空闲显存会影响结果；同一型号不同机房也可能不同。GPU 初始测试失败检查 logs 及 nvidia-smi；如需要针对特定 GPU 调整，在 profiles.py 修改。
+使用 Comfy-Org 官方重打包权重，单文件按需下载至 ComfyUI/models，已存在文件直接复用；图像/视频尽量使用同一编码器。显存较低时自动选 INT8（需要兼容 CUDA/Torch/硬件），若社区镜像已有另一受支持精度的权重会优先复用。量化与 BF16 可能有质量差异。INT8 不兼容时使用兼容镜像或 --profile quality。BF16 原始精度也有硬盘、CPU 内存要求。
 
-## 2. Windows 本地 HTTP 调用
+当前自动部署使用一个 GPU，由 ComfyUI 管理模型缓存与 offload；--num-gpus 仅支持 1，不自动实现多卡张量并行。24/32GB 卡建议 INT8 并预留足够 RAM，低显存不会保证全部尺寸/时长均可运行。显存大小和模型精度、生成分辨率、时长相关，首测建议 RTX PRO 6000 或更大显存。
 
-PowerShell（复制 AutoDL 给出的 SSH 主机和端口）：
+普通实例推荐 DATA_DIR=/root/autodl-tmp/ai-generation；Pro 无独立数据盘，需要设置系统盘空间。模型如果放入预装 ComfyUI 的系统盘则会消耗系统盘，注意检查 df -h；不够可将 models 目录放到数据盘并配置链接。图像和视频结果也保留于 DATA_DIR/outputs，实例释放前必须下载。
+
+## 2. 本地访问
+
+PowerShell（用 AutoDL 实际 SSH 地址和端口替换）：
 
 ```powershell
-ssh -N -o ExitOnForwardFailure=yes -L 6006:127.0.0.1:6006 -p <SSH端口> root@<SSH地址>
+ssh -N -o ExitOnForwardFailure=yes -L 6006:127.0.0.1:6006 -L 8188:127.0.0.1:8188 -p <SSH端口> root@<SSH地址>
 ```
 
-保持窗口打开。默认服务仅绑定 127.0.0.1，不直接暴露公网。可在云端与本地设置同一 API_TOKEN 作为 Bearer 认证。不要把 token、SSH 密码或私有模型权重提交 GitHub。
-
-另开 PowerShell，克隆本仓库或复制 client.py：
+浏览器打开 http://127.0.0.1:8188 使用原生 ComfyUI 图形工作流；Agent 请求 6006。网关默认绑定 loopback，并可用 API_TOKEN 环境变量设定 Bearer token。不要暴露无认证的 ComfyUI / 网关至公网。
 
 ```powershell
 python client.py
-python client.py --model video --first-frame character.png --prompt "Side view running cycle, camera locked" --seconds 4
+python client.py --model video --first-frame character.png --prompt "Side view running cycle, fixed camera" --seconds 4
 ```
-
-SDK 支持原生图片编辑、多参考（启动 ref2va），和首尾帧（启动 fl2va）。图片 6 步，视频默认 50 步、24fps、768 短边、4–15 秒。H3 Image 默认最小生成面积约 2048²，小尺寸输出是模型端缩放，做像素素材时需要后处理。
 
 ```python
 from client import Client
-c = Client()
-job = c.image("Original 2D monster, white background", size="2048x2048", seed=42)
-c.wait(job, "monster.png")
-job = c.video("The character runs in place, fixed camera", seconds=4,
-              first_frame="monster.png", seed=42)
-c.wait(job, "run.mp4")
+c=Client()
+job=c.image("Original cute monster, plain white background",size="2048x2048",seed=42)
+c.wait(job,"monster.png")
+job=c.video("Run in place, fixed camera",seconds=4,first_frame="monster.png",seed=42)
+c.wait(job,"run.mp4")
 ```
 
 | HTTP | 功能 |
 |---|---|
-| GET /health | 网关状态，backend_ready 表示当前后端状态 |
-| GET /api/models | 可用模型 |
-| GET /api/gpu/status | 显存状态 |
-| POST /api/upload | 原始文件 bytes；X-File-Ext 指定 .png/.jpg/.webp/.mp4/.wav/.mp3，单文件 <=30MB |
-| POST /api/image/generate | JSON: prompt,size,seed 等 |
-| POST /api/image/edit | JSON: prompt,size,images（上传 ID 数组） |
-| POST /api/video/generate | JSON: prompt,seconds,first_frame,last_frame,references,aspect_ratio,seed 等 |
+| GET /health | 网关/后端状态 |
+| GET /api/models | 模型和视频变体 |
+| GET /api/gpu/status | GPU 显存 |
+| POST /api/upload | bytes 上传，X-File-Ext 标记格式，单文件 <=30MB |
+| POST /api/image/generate | prompt,size,seed |
+| POST /api/image/edit | prompt,size,images 上传 ID 列表 |
+| POST /api/video/generate | prompt,seconds,first_frame,last_frame,references,aspect_ratio,short_edge,seed,num_inference_steps |
 | GET /api/task/{id} | queued/loading/running/completed/failed |
-| GET /api/task/{id}/content | 下载最终文件（PNG/MP4） |
+| GET /api/task/{id}/content | 下载 PNG / MP4 |
 
-任务串行执行，完成结果在切换模型之前复制至独立 outputs 目录。任务状态存于内存，重启后不会恢复队列；结果文件仍在磁盘直到释放实例。请通过 SDK 下载完成后再释放实例。
+图像尺寸必须为 32 的倍数，最大面积 16777216；使用原生六步采样，无额外提示词增强模型。视频默认 20 步 (Comfy 原生非 Turbo 工作流)、24fps、短边 768、4–15 秒；帧数按 17k+5 对齐，实际时长略有偏差。FL2VA 支持首尾帧；Ref2VA 支持图片/视频/音频参考（视频参考请预先转为 24fps，默认只传画面）；暂不支持首尾帧和参考混合请求。结果下载经过 ComfyUI /history + /view。图像默认 PNG，视频 MP4。统一网关串行提交；手动在原生 UI 提交的任务也会进入 ComfyUI 队列。
 
-## 3. 自动新建实例（可选）
+## 3. 自动创建实例（可选）
 
-AutoDL 容器实例 Pro API 需要实名认证。设置本机环境变量 AUTODL_TOKEN，使用官方兼容镜像 UUID 和 GPU 规格 ID。以下命令默认预览请求，**不会创建收费实例**：
+AutoDL Pro 用户设置本地 AUTODL_TOKEN，输入官方或支持的镜像 UUID，默认仅显示计划、不消费：
 
 ```powershell
-python autodl.py create --image <官方镜像UUID> --gpu pro6000-p --disk 400 --model both
+python autodl.py create --image <镜像UUID> --gpu pro6000-p --disk 200 --model both
 ```
 
-确认配置、价格及磁盘后才加 --confirm。实例启动命令自动从公开 GitHub 拉取并启动。注意官方 Pro API 文档列出的基础镜像可能较旧，必须自行确认兼容 UUID；Pro 不支持 API 无卡开机，且系统盘扩容会产生短期费用。创建失败不要盲目重试；先去控制台确认是否已创建。
+确认收费、系统盘及镜像兼容性后再加 --confirm。社区镜像是否可用于 Pro API 需在控制台确认；不支持就手动创建普通实例，再执行 bootstrap.sh。Pro 自动启动命令使用 DATA_DIR=/root/ai-generation。单卡模式。磁盘参数并不保证足够，应根据模型实际大小增加；创建失败先检查控制台，不要盲目重试。
 
 ```powershell
 python autodl.py status <实例ID>
@@ -101,21 +110,21 @@ python autodl.py stop <实例ID> --confirm
 python autodl.py release <实例ID> --confirm
 ```
 
-release 前需要先关机，且确认全部结果已下载；不会默认自动释放或自动消费。普通实例可以通过网页手动关机或释放。实例释放后不保存云端文件，无长期自定义镜像计划；以后从官方镜像 + 本仓库重新部署。如果长期复用，建议额外选择持久化 DATA_DIR。
+释放前先关机并确认文件已下载。不会自动消费或删除实例。GitHub 不保存权重、密码和 Token。
 
-## 4. 测试与参考
+## 4. 测试和来源
 
 ```bash
 python -m unittest -v
 bash -n bootstrap.sh
 ```
 
-测试是 mock 模型执行，覆盖 GPU 策略、HTTP 上传、队列、任务状态和结果下载；不代表真实模型推理成功。
-
-- [MiniMax H3 官方仓库](https://github.com/MiniMax-AI/MiniMax-H3)
-- [H3 Image 权重](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image)
-- [SGLang H3 部署配方](https://github.com/sgl-project/sglang/blob/main/docs/cookbook/diffusion/MiniMax/MiniMax-H3.mdx)
-- [SGLang H3 Image 部署配方](https://github.com/sgl-project/sglang/blob/main/docs/cookbook/diffusion/MiniMax/MiniMax-H3-Image.mdx)
+- [ComfyUI 官方项目](https://github.com/Comfy-Org/ComfyUI)
+- [ComfyUI 官方 H3 视频节点](https://github.com/Comfy-Org/ComfyUI/blob/master/comfy_extras/nodes_minimax_h3.py)
+- [官方 H3 工作流](https://github.com/Comfy-Org/workflow_templates/blob/main/templates/video_minimax_h3_t2v.json)
+- [官方 H3 Image 工作流](https://github.com/Comfy-Org/workflow_templates/blob/main/templates/image_minimax_h3_image_t2i.json)
+- [Comfy-Org H3 模型权重](https://huggingface.co/Comfy-Org/MiniMax-H3)
+- [Comfy-Org H3 Image 模型权重](https://huggingface.co/Comfy-Org/MiniMax-H3-Image)
 - [AutoDL Pro API](https://www.autodl.com/docs/instance_pro_api/)
 
-使用模型前请阅读各自的权重许可证，商业用途及输出用途受其条款约束。
+模型许可证适用，使用之前请仔细阅读。

@@ -1,10 +1,11 @@
 """AutoDL deploy launcher + local-only HTTP task gateway."""
-import argparse, base64, json, os, queue, re, secrets, shutil, signal, socket, subprocess, sys, threading, time, uuid
+import argparse, json, os, queue, re, secrets, shutil, signal, subprocess, sys, threading, time, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
-from profiles import detect, flags
+from profiles import detect
+from comfy_backend import Comfy, plan, prepare, choose_profile, prefer_existing, build_image as image_graph, build_video as video_graph, dimensions
 
 MODELS = {"image":"MiniMaxAI/MiniMax-H3-Image","video":"MiniMaxAI/MiniMax-H3"}
 DATA = Path(os.environ.get("DATA_DIR","/root/autodl-tmp/ai-generation")).resolve()
@@ -13,56 +14,21 @@ def args():
     p=argparse.ArgumentParser()
     p.add_argument("--model",choices=["image","video","both"],default="both")
     p.add_argument("--video-variant",choices=["fl2va","ref2va","fl2va+ref2va"],default="fl2va")
-    p.add_argument("--profile",choices=["quality","balanced","economy"],default="quality")
+    p.add_argument("--profile",choices=["auto","quality","balanced","economy"],default="auto")
     p.add_argument("--num-gpus",type=int,default=1)
     p.add_argument("--port",type=int,default=6006)
-    p.add_argument("--source",choices=["auto","huggingface","modelscope"],default="auto")
-    p.add_argument("--load-mode",choices=["auto","on-demand","resident"],default="auto")
+    p.add_argument("--source",choices=["auto","huggingface"],default="auto")
     p.add_argument("--download-only",action="store_true")
     p.add_argument("--lazy-download",action="store_true")
-    p.add_argument("--image-path")
-    p.add_argument("--video-path")
+    p.add_argument("--comfy-dir",default=os.getenv("COMFY_DIR","/root/ComfyUI"))
+    p.add_argument("--comfy-port",type=int,default=8188)
+    p.add_argument("--comfy-input-dir")
+    p.add_argument("--skip-download",action="store_true")
+    p.add_argument("--comfy-url",help="Reuse local running ComfyUI, e.g. http://127.0.0.1:8188")
     p.add_argument("--startup-timeout",type=int,default=3600)
     p.add_argument("--task-timeout",type=int,default=7200)
     p.add_argument("--dry-run",action="store_true")
     return p.parse_args()
-
-def download(a, kinds):
-    from huggingface_hub import snapshot_download
-    if a.source=="modelscope" and "image" in kinds and not a.image_path:
-        raise RuntimeError("Image ModelScope mapping not verified; use Hugging Face or --image-path")
-    if "video" in kinds and not a.video_path:
-        patterns=["model_index.json","text_encoder/*"]
-        if "fl2va" in a.video_variant: patterns.append("FL2VA/*")
-        if "ref2va" in a.video_variant: patterns.append("Ref2VA/*")
-        if a.source=="modelscope":
-            from modelscope import snapshot_download as ms
-            a.video_path=ms("MiniMax/MiniMax-H3",allow_patterns=patterns)
-        else:
-            snapshot_download(MODELS["video"],allow_patterns=patterns)
-    if "image" in kinds and not a.image_path:
-        snapshot_download(MODELS["image"],allow_patterns=["model_index.json","pdd_config.json",
-            "pdd_fused_heads.safetensors","processor/*","tokenizer/*","transformer/*","vae/*","scheduler/*"])
-        snapshot_download(MODELS["video"],allow_patterns=["text_encoder/*","model_index.json"])
-
-def http(url, body=None, headers=None, timeout=60):
-    if isinstance(body,dict):
-        body=json.dumps(body).encode()
-        headers={"Content-Type":"application/json",**(headers or {})}
-    with urlopen(Request(url,data=body,headers=headers or {}),timeout=timeout) as r:
-        return r.read()
-
-def backend_json(url, body=None, timeout=60):
-    return json.loads(http(url,body,timeout=timeout))
-
-def multipart(fields, paths):
-    boundary=uuid.uuid4().hex
-    chunks=[]
-    for k,v in fields.items():
-        chunks.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode())
-    for p in paths:
-        chunks.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"{p.name}\"\r\nContent-Type: application/octet-stream\r\n\r\n".encode()+p.read_bytes()+b"\r\n")
-    return b"".join(chunks)+f"--{boundary}--\r\n".encode(), {"Content-Type":"multipart/form-data; boundary="+boundary}
 
 def upload_path(key):
     if not re.fullmatch(r"[0-9a-f]{32}\.(png|jpg|webp|mp4|wav|mp3)",key):
@@ -76,11 +42,9 @@ def build_image(body):
     if not isinstance(prompt,str) or not prompt.strip(): raise ValueError("prompt required")
     size=body.get("size","2048x2048")
     if not isinstance(size,str) or not re.fullmatch(r"\d{2,4}x\d{2,4}",size): raise ValueError("size must be WxH")
-    w,h=map(int,size.split("x"))
-    if max(w,h)>8192 or w*h>16777216 or min(w,h)<32: raise ValueError("Unsupported image size")
+    dimensions(size)
     params={"model":MODELS["image"],"prompt":prompt,"size":size,"response_format":"b64_json","num_inference_steps":6}
-    for k in ("seed","quality","min_generation_area"):
-        if k in body: params[k]=body[k]
+    if "seed" in body: params["seed"]=int(body["seed"])
     paths=[upload_path(x) for x in body.get("images",[])]
     if len(paths)>8 or any(p.suffix not in (".png",".jpg",".webp") for p in paths): raise ValueError("Invalid image references")
     return params,paths
@@ -103,17 +67,24 @@ def build_video(body,variant):
     task="ref2va" if body.get("references") else ("fl2va" if conditions else "t2va")
     if (task=="ref2va" and "ref2va" not in variant) or (task!="ref2va" and "fl2va" not in variant):
         raise ValueError("Requested task requires another --video-variant")
-    ratio=body.get("aspect_ratio","auto" if conditions else "16:9")
+    if body.get("references") and ("first_frame" in body or "last_frame" in body):
+        raise ValueError("Native ComfyUI reference workflow does not yet support mixed keyframes")
+    if len(body.get("references",[]))>9: raise ValueError("Too many references")
+    ratio=body.get("aspect_ratio","16:9")
     if ratio not in ("auto","16:9","9:16","1:1","4:3","3:4","21:9"): raise ValueError("Unsupported aspect ratio")
     req={"model":MODELS["video"],"prompt":prompt,"seconds":seconds,"task":task,"conditions":conditions,
-         "target":{"short_edge":768,"aspect_ratio":ratio,"duration_seconds":float(seconds)},
-         "num_outputs_per_prompt":1,"num_inference_steps":50,"flow_shift":12.0,"audio_flow_shift":3.0}
-    for k in ("seed","quality","num_inference_steps","flow_shift","audio_flow_shift"):
-        if k in body: req[k]=body[k]
+         "target":{"short_edge":int(body.get("short_edge",768)),"aspect_ratio":ratio,"duration_seconds":float(seconds)},
+         "num_outputs_per_prompt":1,"num_inference_steps":20}
+    for k in ("seed","num_inference_steps"):
+        if k in body: req[k]=int(body[k])
+    if not 1<=req["num_inference_steps"]<=100: raise ValueError("Invalid steps")
+    if req["target"]["short_edge"] not in (480,576,640,768): raise ValueError("Invalid short_edge")
+    if any(sum(c["type"]==typ and c["role"]=="reference" for c in conditions)>limit for typ,limit in (("image",9),("video",3),("audio",3))):
+        raise ValueError("Too many references of one type")
     return req
 
 class Manager:
-    def __init__(self,a,kinds,gpus):
+    def __init__(self,a,kinds,gpus,weights=None):
         self.a,self.kinds,self.gpus=a,kinds,gpus
         self.jobs={}
         self.queue=queue.Queue(maxsize=64)
@@ -121,18 +92,9 @@ class Manager:
         self.active=None
         self.proc=None
         self.ready=False
-        self.port=None
         self.log=None
-    def command(self,kind,port):
-        path=getattr(self.a,kind+"_path") or MODELS[kind]
-        # use the public CLI rather than an internal module
-        cmd=[shutil.which("sglang") or "sglang","serve","--model-path",path,
-             "--model-type","diffusion","--served-model-name",MODELS[kind],"--host","127.0.0.1","--port",str(port)]
-        if kind=="video": cmd += ["--model-variant",self.a.video_variant]
-        if getattr(self.a,kind+"_path"): cmd += ["--model-id",MODELS[kind]]
-        return cmd+flags(kind,self.gpus,self.a.profile,self.a.num_gpus)
-    @property
-    def url(self): return f"http://127.0.0.1:{self.port}"
+        self.weights=weights or {}
+        self.comfy=None
     def stop(self):
         self.ready=False
         if self.proc:
@@ -145,25 +107,50 @@ class Manager:
         if self.log: self.log.close(); self.log=None
         self.active=None
     def load(self,kind):
-        if kind==self.active and self.proc and self.proc.poll() is None and self.ready: return
-        self.stop()
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1",0)); self.port=sock.getsockname()[1]
-        cmd=self.command(kind,self.port)
-        print("启动:",cmd,flush=True)
-        self.log=(DATA/"logs"/f"{kind}.log").open("ab")
-        env=os.environ.copy()
-        env.setdefault("PYTORCH_CUDA_ALLOC_CONF","expandable_segments:True")
-        self.proc=subprocess.Popen(cmd,stdout=self.log,stderr=subprocess.STDOUT,start_new_session=True,env=env,cwd=DATA)
+        # One ComfyUI process for both models; ComfyUI handles weight offloading.
+        if not self.ready: raise RuntimeError("ComfyUI unavailable")
         self.active=kind
-        until=time.monotonic()+self.a.startup_timeout
-        while time.monotonic()<until:
-            if self.proc.poll() is not None: break
-            try:
-                http(self.url+"/health",timeout=5); self.ready=True; return
-            except Exception: time.sleep(3)
-        self.stop()
-        raise RuntimeError(f"{kind} backend failed to become ready; see {DATA}/logs/{kind}.log")
+    def connect(self):
+        root=Path(self.a.comfy_dir).resolve()
+        inp=Path(self.a.comfy_input_dir or root/"input").resolve()
+        url=self.a.comfy_url or f"http://127.0.0.1:{self.a.comfy_port}"
+        from urllib.parse import urlsplit
+        parsed=urlsplit(url)
+        if parsed.scheme!="http" or parsed.hostname not in ("127.0.0.1","localhost","::1") or parsed.path not in ("","/") or parsed.username:
+            raise ValueError("Only local ComfyUI HTTP URL is supported")
+        self.comfy=Comfy(url,inp,self.a.task_timeout)
+        try:
+            info=self.comfy.json("/object_info")
+            print("Reusing running ComfyUI",url,flush=True)
+        except Exception:
+            if self.a.comfy_url: raise RuntimeError("Specified ComfyUI service unreachable")
+            cmd=[os.environ.get("COMFY_PYTHON",sys.executable),str(root/"main.py"),
+                 "--listen","127.0.0.1","--port",str(self.a.comfy_port),"--input-directory",str(inp)]
+            if self.a.profile=="economy" or min((g.free_gib for g in self.gpus),default=24)<40: cmd+=["--lowvram"]
+            if self.a.num_gpus!=1: raise ValueError("ComfyUI native H3 uses one GPU per process")
+            self.log=(DATA/"logs"/"comfyui.log").open("ab")
+            self.proc=subprocess.Popen(cmd,cwd=root,stdout=self.log,stderr=subprocess.STDOUT,start_new_session=True)
+            until=time.monotonic()+self.a.startup_timeout
+            while time.monotonic()<until:
+                if self.proc.poll() is not None: raise RuntimeError("ComfyUI exited; see logs/comfyui.log")
+                try:
+                    info=self.comfy.json("/object_info"); break
+                except Exception: time.sleep(2)
+            else: raise TimeoutError("ComfyUI startup timeout")
+        needed={"UNETLoader","CLIPLoader","VAELoader"}
+        if "image" in self.kinds: needed.update(["MiniMaxH3ImageConditioning","KSampler","SaveImage"])
+        if "video" in self.kinds:
+            needed.update(["CreateVideo","SaveVideo","VAEDecodeAudio","SamplerCustomAdvanced"])
+            if "fl2va" in self.a.video_variant: needed.add("MiniMaxH3ImageToVideo")
+            if "ref2va" in self.a.video_variant: needed.add("MiniMaxH3ReferenceToVideo")
+        missing=needed-set(info)
+        if missing: raise RuntimeError("ComfyUI missing native H3 nodes: "+", ".join(sorted(missing))+"; update ComfyUI")
+        for cls,field,keys in [("UNETLoader","unet_name",("image","fl2va","ref2va")),("CLIPLoader","clip_name",("encoder",)),("VAELoader","vae_name",("image_vae","video_vae","audio_vae"))]:
+            entry=info[cls]["input"]["required"][field][0]
+            if isinstance(entry,list):
+                for key in keys:
+                    if key in self.weights and self.weights[key] not in entry: raise RuntimeError(f"ComfyUI cannot see {self.weights[key]}; check models path and restart")
+        self.ready=True
     def submit(self,kind,body):
         if kind not in self.kinds: raise ValueError("Model not deployed")
         payload=build_image(body) if kind=="image" else build_video(body,self.a.video_variant)
@@ -188,34 +175,21 @@ class Manager:
             except Exception as e:
                 detail=str(e)
                 if isinstance(e,HTTPError): detail+=" "+e.read(2048).decode(errors="replace")
-                self.stop()
                 self.update(key,status="failed",error=detail)
             finally: self.queue.task_done()
     def generate(self,key,kind,payload):
-        timeout=self.a.task_timeout
         if kind=="image":
             params,paths=payload
-            if paths:
-                body,headers=multipart(params,paths)
-                obj=json.loads(http(self.url+"/v1/images/edits",body,headers,timeout))
-            else:
-                obj=backend_json(self.url+"/v1/images/generations",params,timeout)
-            data=base64.b64decode(obj["data"][0]["b64_json"],validate=True)
-            suffix=".png"
+            graph=image_graph(params,self.weights,[self.comfy.stage(p) for p in paths],"h3_gateway/"+key)
         else:
-            obj=backend_json(self.url+"/v1/videos",payload,60)
-            remote=obj["id"]
-            until=time.monotonic()+timeout
-            while True:
-                if time.monotonic()>until: raise TimeoutError("Video generation timed out")
-                obj=backend_json(self.url+"/v1/videos/"+remote)
-                if obj["status"]=="completed": break
-                if obj["status"] in ("failed","cancelled"): raise RuntimeError(str(obj))
-                time.sleep(3)
-            data=http(self.url+"/v1/videos/"+remote+"/content",timeout=timeout)
-            suffix=".mp4"
-        dest=DATA/"outputs"/(key+suffix)
-        tmp=dest.with_suffix(".tmp"); tmp.write_bytes(data); tmp.rename(dest)
+            from urllib.parse import urlsplit,unquote
+            conditions=[]
+            for c in payload["conditions"]:
+                p=Path(unquote(urlsplit(c["uri"]).path))
+                conditions.append((c,self.comfy.stage(p)))
+            graph=video_graph(payload,self.weights,conditions,"h3_gateway/"+key)
+        dest=DATA/"outputs"/(key+(".png" if kind=="image" else ".mp4"))
+        self.comfy.run(graph,kind,dest)
 
 def handler(manager):
     token=os.getenv("API_TOKEN","")
@@ -275,30 +249,32 @@ def handler(manager):
 def main():
     a=args()
     kinds=["image","video"] if a.model=="both" else [a.model]
-    if a.model=="both" and a.load_mode=="resident":
-        raise SystemExit("Both uses safe sequential model switching; dual residency not implemented")
-    if a.source=="modelscope" and "image" in kinds and not a.image_path:
-        raise SystemExit("ModelScope image mapping unverified; use huggingface or local --image-path")
+    if a.num_gpus!=1: raise SystemExit("Native ComfyUI H3 currently uses a single GPU per process. Select one GPU with CUDA_VISIBLE_DEVICES.")
     for sub in ("uploads","outputs","logs","hf"): (DATA/sub).mkdir(parents=True,exist_ok=True)
     os.environ.setdefault("HF_HOME",str(DATA/"hf"))
-    print("Data disk free GiB:",round(shutil.disk_usage(DATA).free/2**30,1),flush=True)
-    if a.download_only:
-        download(a,kinds); return
-    gpus=detect()
-    manager=Manager(a,kinds,gpus)
-    for kind in kinds: print("计划:",manager.command(kind,30010),flush=True)
+    root=Path(a.comfy_dir).resolve(); models=root/"models"
+    if not (root/"main.py").is_file(): raise SystemExit("Set COMFY_DIR to an existing ComfyUI installation, or run bootstrap.sh")
+    gpus=[] if a.download_only else detect()
+    free=min((g.free_gib for g in gpus),default=0)
+    profile=choose_profile(models,kinds,a.video_variant,a.profile,free)
+    manifest=prefer_existing(models,plan(kinds,a.video_variant,profile),a.profile)
+    print("ComfyUI profile:",profile,"weights:",manifest,"free disk GiB:",round(shutil.disk_usage(DATA).free/2**30,1),flush=True)
     if a.dry_run: return
-    if not a.lazy_download: download(a,kinds)
-    elif a.source=="modelscope":
-        raise SystemExit("Use predownload with ModelScope")
-    if a.load_mode=="resident" or (len(kinds)==1 and a.load_mode=="auto"): manager.load(kinds[0])
-    threading.Thread(target=manager.worker,daemon=True).start()
-    server=ThreadingHTTPServer(("127.0.0.1",a.port),handler(manager))
-    def shutdown(signum,frame): raise KeyboardInterrupt
-    signal.signal(signal.SIGTERM,shutdown)
+    if a.lazy_download: raise SystemExit("ComfyUI requires weights before inference; use --skip-download for preinstalled weights")
+    weights=prepare(models,manifest,not a.skip_download)
+    if a.download_only: return
+    if not gpus or free<12: raise SystemExit("Insufficient available GPU memory (or missing GPU)")
+    manager=Manager(a,kinds,gpus,weights)
     try:
-        print(f"HTTP: http://127.0.0.1:{a.port} (SSH tunnel)",flush=True)
-        server.serve_forever()
-    except KeyboardInterrupt: pass
-    finally: server.server_close(); manager.stop()
+        manager.connect()
+        threading.Thread(target=manager.worker,daemon=True).start()
+        server=ThreadingHTTPServer(("127.0.0.1",a.port),handler(manager))
+        def shutdown(signum,frame): raise KeyboardInterrupt
+        signal.signal(signal.SIGTERM,shutdown)
+        try:
+            print(f"HTTP: http://127.0.0.1:{a.port} ; ComfyUI: {manager.comfy.url}",flush=True)
+            server.serve_forever()
+        except KeyboardInterrupt: pass
+        finally: server.server_close()
+    finally: manager.stop()
 if __name__=="__main__": main()
